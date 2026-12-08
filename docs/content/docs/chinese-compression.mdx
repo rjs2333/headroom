@@ -25,19 +25,22 @@ uv pip install --python .zh-inference/Scripts/python.exe transformers==5.13.1 pe
 
 ### 在当前进程启用
 
-安装包含本页的 Headroom 版本。在另一终端从仓库运行以下命令。
+从本分支源码安装，让 Maturin 构建 `headroom._core` 并写入 `headroom.compressor` 插件元数据。Windows 需要匹配 `rust-toolchain.toml` 的 Rust MSVC 工具链和 Visual Studio Build Tools 的 C++ 工具及 Windows SDK。请在可调用该工具链的 PowerShell 中运行以下命令。
 
 ```powershell
+uv venv --python 3.11 .zh-proxy
+uv pip install --python .zh-proxy/Scripts/python.exe ".[proxy]"
+.zh-proxy/Scripts/python.exe -I -c "import headroom._core; from importlib.metadata import entry_points; print(next(e for e in entry_points(group='headroom.compressor') if e.name == 'kompress_zh').load())"
 $env:HEADROOM_ZH_ENDPOINT = 'http://127.0.0.1:8018/v1/chat/completions'
 $env:HEADROOM_ZH_TIMEOUT_SECONDS = '25'
-headroom proxy --port 8788 --compressor kompress_zh
+.zh-proxy/Scripts/headroom.exe proxy --port 8788 --compressor kompress_zh
 ```
 
 `--compressor kompress_zh` 把中文压缩器加到默认压缩器集合。也可以使用 `HEADROOM_COMPRESSORS=kompress_zh`。自管服务的模型名用 `HEADROOM_ZH_MODEL` 指定，默认为 `kompress_zh`。只接受 `127.0.0.1` 或 `[::1]` 的 HTTP 端口。连接绕过环境代理，且不会跟随重定向。`HEADROOM_OFFLINE=1` 按上游的无出站连接政策关闭此推理路径。权重下载与代理请求分开，代理不会替你下载权重。
 
 调用 `POST /v1/compress` 时传入 `"config":{"mode":"ccr"}`。使用返回文本里的 `<<ccr:…>>` 哈希调用 `GET /v1/retrieve/{hash}` 可查看完整原文。默认无 CCR 模式和 `--lossless` 模式保留上游行为。模型忙、连接失败、超时或输出无法通过校验时继续走上游。默认推理超时为 2 秒，本次 CPU 样本需要放宽此设置。总时限仍受上游的请求压缩超时约束。
 
-锚点检查覆盖常见日期、数值及单位、比较符、英文标识符、网址、路径及否定和强制用语。它要求锚点按原顺序保留，包含格式变化的候选也可能被拒绝。校验通过的压缩稿仍可能改写锚点之外的语义，原文以 CCR 回查为准。CCR 的可回查期限取决于所用存储的 TTL 和容量。
+锚点检查覆盖常见日期、数值及单位、比较符、英文标识符、网址、路径及否定、条件和强制用语。锚点和包含锚点的完整句子都须按原顺序保留，句内的主体、从句和标点也必须一致。格式变更可能使候选被拒绝。校验通过的压缩稿仍可能改写锚点之外的语义，原文以 CCR 回查为准。CCR 的可回查期限取决于所用存储的 TTL 和容量。
 
 模型和权重来源
 

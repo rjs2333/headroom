@@ -21,7 +21,7 @@ from headroom.transforms.content_router import ContentRouter, ContentRouterConfi
 ANCHORS = "2026年12月9日不得调整 JOB_17 的上限 <= 80毫秒，必须使用 C:\\logs\\run.txt。"
 SUMMARY = f"安排复核，保留备查材料。{ANCHORS}"
 SOURCE = (
-    "请先查阅之前的协调说明，把大家已经确认的执行安排整理出来。日常沟通背景可以合并描述，"
+    "请先查阅之前的协调说明，把大家已经确认的执行安排整理出来。日常沟通背景可合并描述，"
     "相关材料整理完毕以后统一交给负责复核的同事，供后续查证使用。期间发生的任何变化都要及时"
     "联系同事交换意见，等大家了解现场的情况之后再约定下一步待处理的事情。"
     "各方补充的说明都放在一起，方便复核的人顺着时间和经过查阅。在最终整理完成以后，"
@@ -181,6 +181,40 @@ def test_declines_anchor_loss_and_no_net_gain(monkeypatch, prediction):
             router().compress(SOURCE).compressed
             == router(selected=False).compress(SOURCE).compressed
         )
+        assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("rule", "flipped"),
+    [
+        ("甲不允许自动重启。乙允许自动重启。", "乙不允许自动重启。甲允许自动重启。"),
+        ("甲必须留档，乙负责复核。", "乙必须留档，甲负责复核。"),
+        ("如果甲在场，乙负责复核。", "如果乙在场，甲负责复核。"),
+        ("甲组上限 <= 80毫秒，乙组上限 <= 20毫秒。", "乙组上限 <= 80毫秒，甲组上限 <= 20毫秒。"),
+    ],
+)
+def test_rejects_subject_swap_with_identical_anchors(monkeypatch, rule, flipped):
+    # No anchors in the background, so dropping it is permitted when the rule
+    # survives intact. The old anchor-only check accepted every flipped result.
+    background = "本次说明面向值班人员，文中提到的处理流程由维护小组统一发布，详情可见内部工作台。"
+    source = background * 6 + rule
+    assert zh._anchors(source) == zh._anchors(flipped)
+    with local_model(monkeypatch, flipped) as requests:
+        result = router().compress(source)
+        assert result.compressed == source
+        assert len(requests) == 1
+    with local_model(monkeypatch, rule) as requests:
+        result = router().compress(source)
+        assert result.strategy_chain == ["external:kompress_zh"]
+        assert result.compressed.startswith(rule + "\n\n<<ccr:")
+        assert len(requests) == 1
+
+
+def test_reported_swap_reaches_model_and_keeps_original(monkeypatch):
+    pad = "本次说明面向值班人员，文中提到的处理流程由维护小组统一发布，详情可以在内部工作台查阅。"
+    source = pad * 6 + "甲不允许自动重启。乙允许自动重启。"
+    with local_model(monkeypatch, "乙不允许自动重启。甲允许自动重启。") as requests:
+        assert router().compress(source).compressed == source
         assert len(requests) == 1
 
 
