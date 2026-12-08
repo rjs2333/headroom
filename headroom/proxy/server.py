@@ -1097,7 +1097,8 @@ def _apply_compressor_selection(
     """
     if compressors is None:
         return
-    selected = {name.strip() for name in compressors if name.strip()}
+    # The Chinese prose lane is additive to the default built-ins.
+    selected = {name.strip() for name in compressors if name.strip()} - {"kompress_zh"}
     if not selected:
         return
     select_all = "*" in selected

@@ -13,6 +13,7 @@
     "code-compression",
     "image-compression",
     "text-and-logs",
+    "chinese-compression",
     "---Reversible Compression---",
     "ccr",
     "---Cache & Context---",

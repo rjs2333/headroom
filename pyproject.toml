@@ -430,6 +430,9 @@ sandbox = [
 headroom = "headroom.cli.main:main"
 headroom-cache-ttl = "headroom.cache.ttl_estimator:main"
 
+[project.entry-points."headroom.compressor"]
+kompress_zh = "headroom.transforms.chinese_prose:ChineseProseCompressor"
+
 [project.urls]
 Homepage = "https://docs.headroomlabs.ai"
 Documentation = "https://docs.headroomlabs.ai/docs"

@@ -3204,6 +3204,8 @@ class _PerRequestRuntimeState:
     """
 
     compression_policy: Any = None
+    external_tokenizer: Tokenizer | None = None
+    external_compression_store: Any = None
     target_ratio: float | None = None
     # Whether an `apply()` call owns this state and the ML budget therefore
     # applies. False on the INSTANCE-SCOPED DEFAULT that direct `compress()`
@@ -3378,6 +3380,11 @@ class ContentRouter(Transform):
         # request path stays byte-identical. Built-in registry entries are
         # filtered out here so they are only ever dispatched by the if/elif.
         self._active_external_compressors: list[Any] = self._resolve_active_external_compressors()
+        self._live_recovery_strategies = {
+            f"external:{compressor.descriptor.name}"
+            for compressor in self._active_external_compressors
+            if getattr(compressor, "requires_full_recovery", False)
+        }
 
         # Lazy-loaded compressors
         self._code_compressor: Any = None
@@ -4014,7 +4021,18 @@ class ContentRouter(Transform):
             if strategy == CompressionStrategy.MIXED:
                 result = self._compress_mixed(content, context, question, bias=bias)
             else:
-                result = self._compress_pure(content, strategy, context, question, bias=bias)
+                result = self._compress_pure(
+                    content,
+                    strategy,
+                    context,
+                    question,
+                    bias=bias,
+                    standalone_prose=(
+                        not force_kompress
+                        and not mixed
+                        and detection.content_type == ContentType.PLAIN_TEXT
+                    ),
+                )
 
         # Empty-output guard: compression must NEVER blank out non-empty input.
         # An empty user-message content makes Anthropic reject the whole request
@@ -4397,6 +4415,8 @@ class ContentRouter(Transform):
         context: str,
         question: str | None = None,
         bias: float = 1.0,
+        *,
+        standalone_prose: bool = False,
     ) -> RouterCompressionResult:
         """Compress pure (non-mixed) content.
 
@@ -4413,7 +4433,12 @@ class ContentRouter(Transform):
         original_tokens = _estimate_tokens(content)
 
         compressed, compressed_tokens, strategy_chain, reversible = self._apply_strategy_to_content(
-            content, strategy, context, question=question, bias=bias
+            content,
+            strategy,
+            context,
+            question=question,
+            bias=bias,
+            _standalone_prose=standalone_prose,
         )
         # The routing decision keeps the detected content type; only the
         # strategy is narrowed to what ran.
@@ -4695,6 +4720,8 @@ class ContentRouter(Transform):
         strategy: CompressionStrategy,
         context: str,
         question: str | None,
+        *,
+        standalone_prose: bool = False,
     ) -> tuple[str, int, list[str]] | None:
         """Route a block through a *selected* external compressor, or ``None``.
 
@@ -4739,8 +4766,23 @@ class ContentRouter(Transform):
                 continue
             if not _external_compressor_matches(descriptor, content_mime):
                 continue
+            # Optional routing requirements live on the plugin object, keeping
+            # the serialized CompressorDescriptor contract unchanged.
+            if getattr(compressor, "standalone_only", False) and not standalone_prose:
+                continue
+            require_full_recovery = getattr(compressor, "requires_full_recovery", False)
+            if require_full_recovery and not (
+                self.config.ccr_enabled and self.config.ccr_inject_marker
+            ):
+                continue
             result = self._run_external_compressor(
-                compressor, descriptor.name, content, content_mime, context, question
+                compressor,
+                descriptor.name,
+                content,
+                content_mime,
+                context,
+                question,
+                require_full_recovery=require_full_recovery,
             )
             if result is not None:
                 return result
@@ -4754,6 +4796,8 @@ class ContentRouter(Transform):
         content_mime: str,
         context: str,
         question: str | None,
+        *,
+        require_full_recovery: bool = False,
     ) -> tuple[str, int, list[str]] | None:
         """Invoke one external compressor via the contract; fail open to ``None``."""
         inp = CompressInput(
@@ -4806,7 +4850,27 @@ class ContentRouter(Transform):
         # Persist the hash -> original recovery map the SAME way SmartCrusher
         # mirrors its markers, so a later /v1/retrieve resolves each hash. A
         # hash the store did not take points nowhere: fall back instead.
-        if not self._persist_external_recoverable(out.recoverable, name, context):
+        if require_full_recovery:
+            digest = hashlib.sha256(content.encode()).hexdigest()[:24]
+            marker = f"<<ccr:{digest}>>"
+            if (
+                compressed_tokens >= _estimate_tokens(content)
+                or out.recoverable != {digest: content}
+                or not compressed.endswith(marker)
+                or CCR_RETRIEVAL_MARKER_RE.findall(compressed) != [marker]
+            ):
+                return None
+            tokenizer = self._runtime_state_var.get().external_tokenizer
+            try:
+                if tokenizer is not None and tokenizer.count_text(
+                    compressed
+                ) >= tokenizer.count_text(content):
+                    return None
+            except Exception:  # noqa: BLE001 - savings cannot be verified
+                return None
+        if not self._persist_external_recoverable(
+            out.recoverable, name, context, verify=require_full_recovery
+        ):
             logger.warning(
                 "external compressor %r: CCR store did not keep its originals; "
                 "falling back to built-in",
@@ -4824,14 +4888,15 @@ class ContentRouter(Transform):
         return compressed, compressed_tokens, [f"external:{name}"]
 
     def _persist_external_recoverable(
-        self, recoverable: dict[str, str], name: str, context: str
+        self, recoverable: dict[str, str], name: str, context: str, *, verify: bool = False
     ) -> bool:
         """Mirror an external compressor's hash -> original map into the CCR store.
 
         Mirrors SmartCrusher's ``_mirror_single_hash_to_python_store``: each
         entry is stored under its own hash via ``explicit_hash`` so a
         ``/v1/retrieve/{hash}`` lookup returns the original. Returns whether
-        every entry was stored (True without a store module, as SmartCrusher):
+        every entry was stored. With ``verify=True`` each entry must also be live;
+        otherwise stripped builds can proceed without the store, as SmartCrusher:
         on False the caller discards the compressed block, whose markers would
         point nowhere. Failures are logged and never break the request.
         """
@@ -4841,9 +4906,11 @@ class ContentRouter(Transform):
             from ..cache.compression_store import get_compression_store
         except ImportError as exc:  # stripped builds ship no CCR store
             logger.debug("external compressor %r: CCR store unavailable (%s)", name, exc)
-            return True
+            return not verify
         try:
-            store = get_compression_store()
+            store = self._runtime_state_var.get().external_compression_store if verify else None
+            if store is None:
+                store = get_compression_store()
         except Exception as exc:  # noqa: BLE001 - never break the request
             logger.debug("external compressor %r: CCR store unavailable (%s)", name, exc)
             return False
@@ -4863,6 +4930,8 @@ class ContentRouter(Transform):
                     compression_strategy=strategy_label,
                     explicit_hash=ccr_hash,
                 )
+                if verify and not store.exists(ccr_hash):
+                    return False
             except ValueError:
                 # explicit_hash must be hex; a malformed hash means this entry
                 # won't be retrievable, but the request must not break.
@@ -4973,6 +5042,7 @@ class ContentRouter(Transform):
         question: str | None = None,
         bias: float = 1.0,
         _allow_embedded: bool = True,
+        _standalone_prose: bool = False,
     ) -> tuple[str, int, list[str], bool]:
         """Apply a compression strategy to content.
 
@@ -5148,7 +5218,9 @@ class ContentRouter(Transform):
         # byte-identical to today. Fully fail-open: a non-match, an error,
         # malformed/empty output, or an expansion all return None and fall
         # through to the EXISTING built-in dispatch UNCHANGED.
-        external = self._try_external_compressor(content, strategy, context, question)
+        external = self._try_external_compressor(
+            content, strategy, context, question, standalone_prose=_standalone_prose
+        )
         if external is not None:
             return (*external, bool(CCR_RETRIEVAL_MARKER_RE.search(external[0])))
 
@@ -6943,6 +7015,8 @@ class ContentRouter(Transform):
             _PerRequestRuntimeState(
                 kompress_deadline_started_at=time.perf_counter(),
                 ml_budget_active=True,
+                external_tokenizer=tokenizer,
+                external_compression_store=kwargs.get("compression_store"),
             )
         )
 
@@ -7998,7 +8072,13 @@ class ContentRouter(Transform):
                         compression_store=kwargs.get("compression_store"),
                         store_wrote=_ccr_store_wrote,
                     )
-                    if self._markers_currently_retrievable(
+                    # The ordinary cache deliberately tolerates unknown CCR
+                    # liveness. Strict results need a fresh successful write
+                    # and liveness check each time they are produced.
+                    requires_live_recovery = not self._live_recovery_strategies.isdisjoint(
+                        getattr(result, "strategy_chain", ())
+                    )
+                    if not requires_live_recovery and self._markers_currently_retrievable(
                         _marker_hashes,
                         compression_store=kwargs.get("compression_store"),
                     ):
@@ -8011,7 +8091,7 @@ class ContentRouter(Transform):
                         )
                     # Freeze "compress" so the cache-hit path above never
                     # re-applies a tighter min_ratio to this block.
-                    if freeze_decision:
+                    if freeze_decision and not requires_live_recovery:
                         self._record_frozen_verdict(content_key, True)
                     if netcost_enabled and not self._net_cost_allows(
                         slot_idx=slot_idx,
@@ -9316,7 +9396,8 @@ class ContentRouter(Transform):
                 compression_store=compression_store,
                 store_wrote=_blk_store_wrote,
             )
-            if self._markers_currently_retrievable(
+            requires_live_recovery = not self._live_recovery_strategies.isdisjoint(_chain)
+            if not requires_live_recovery and self._markers_currently_retrievable(
                 _blk_markers,
                 compression_store=compression_store,
             ):
@@ -9329,8 +9410,10 @@ class ContentRouter(Transform):
                 )
             # Freeze "compress" so the cache-hit path above never re-applies a
             # tighter min_ratio to this block.
-            if freeze_decision and self._frozen_verdict_recoverable(
-                result.strategy_used, result.compressed
+            if (
+                freeze_decision
+                and not requires_live_recovery
+                and self._frozen_verdict_recoverable(result.strategy_used, result.compressed)
             ):
                 self._record_frozen_verdict(content_key, True)
             transforms_applied.append(f"router:{strategy_label}:{result.strategy_used.value}")

@@ -622,7 +622,8 @@ def dashboard(port: int | None, no_open: bool) -> None:
         "Repeat the flag or pass a comma-separated list; recognized names are "
         "smart_crusher, kompress, code_aware, search, log, tabular, config, "
         "html, image. Unselected built-ins are disabled; '*' selects all. "
-        "Omit to keep every compressor enabled (default). "
+        "Selecting only kompress_zh adds the Chinese prose lane to the default built-ins. "
+        "Omit to keep the default built-ins. "
         "Env: HEADROOM_COMPRESSORS."
     ),
 )
